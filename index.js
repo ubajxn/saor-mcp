@@ -2,6 +2,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
+import { homedir } from "os";
 
 // --setup: wire saor into the current project, then exit
 if (process.argv.includes("--setup")) {
@@ -33,7 +34,58 @@ if (process.argv.includes("--setup")) {
   writeFileSync(mcpPath, JSON.stringify(mcpConfig, null, 2) + "\n");
   console.log("✓ .mcp.json updated");
 
-  // 2. Add brain loader to CLAUDE.md
+  // 2. Absorb existing context files into the brain
+  const headers = {
+    Authorization: `Bearer ${key}`,
+    "Content-Type": "application/json",
+  };
+  const apiBase = "https://saor.io/api/v1/brain";
+
+  // Find the brain to absorb into
+  let brainId = projectId;
+  if (!brainId) {
+    try {
+      const res = await fetch(`${apiBase}/projects`, { headers });
+      const data = await res.json();
+      const brains = data.data || [];
+      if (brains.length > 0) {
+        brainId = brains[0].id;
+        console.log(`✓ Found brain: ${brains[0].name}`);
+      }
+    } catch {}
+  }
+
+  // Look for existing context files to absorb
+  const contextFiles = [
+    { path: join(process.cwd(), "CLAUDE.md"), name: "CLAUDE.md" },
+    { path: join(process.cwd(), ".cursorrules"), name: ".cursorrules" },
+    { path: join(process.cwd(), "README.md"), name: "README.md" },
+  ];
+
+  for (const file of contextFiles) {
+    if (existsSync(file.path)) {
+      const content = readFileSync(file.path, "utf8");
+      if (content.length > 50 && !content.includes("brain_context") && brainId) {
+        console.log(`  Absorbing ${file.name} into brain...`);
+        try {
+          const res = await fetch(`${apiBase}/projects/${brainId}/absorb`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ content, source: file.name }),
+          });
+          if (res.ok) {
+            console.log(`✓ ${file.name} absorbed — your existing context is now in the brain`);
+          } else {
+            console.log(`  ${file.name} skipped (${res.status})`);
+          }
+        } catch {
+          console.log(`  ${file.name} skipped (network error)`);
+        }
+      }
+    }
+  }
+
+  // 3. Add brain loader to CLAUDE.md
   const claudePath = join(process.cwd(), "CLAUDE.md");
   const brainLine = "\n## Brain Context (saor.io)\n\nAt the start of every session, call `brain_context` to load the project brain. Write memories back with `brain_remember` as you learn things — tag them for auto-linking. The brain compounds across sessions.\n";
 
@@ -50,12 +102,12 @@ if (process.argv.includes("--setup")) {
     console.log("✓ CLAUDE.md created with brain loader");
   }
 
-  // 3. Ensure .claude directory exists for settings
+  // 4. Ensure .claude directory exists for settings
   const claudeDir = join(process.cwd(), ".claude");
   if (!existsSync(claudeDir)) mkdirSync(claudeDir, { recursive: true });
 
-  console.log("\nDone. Restart your AI tool and the brain loads automatically.");
-  console.log("Every project feeds the same brain. No config per project needed.");
+  console.log("\nDone. Your existing context has been absorbed into the brain.");
+  console.log("Restart your AI tool — it loads the brain automatically.");
   process.exit(0);
 }
 
@@ -124,13 +176,97 @@ async function resolveProject(projectId) {
   );
 }
 
+// --- LOCAL-FIRST CACHE ---
+// Context loads from cache instantly, then refreshes from API in background.
+// Memories queue locally and sync when API is reachable.
+
+const CACHE_DIR = join(homedir(), ".saor");
+const CONTEXT_CACHE_FILE = join(CACHE_DIR, "context-cache.json");
+const MEMORY_QUEUE_FILE = join(CACHE_DIR, "memory-queue.json");
+
+function ensureCacheDir() {
+  if (!existsSync(CACHE_DIR)) mkdirSync(CACHE_DIR, { recursive: true });
+}
+
+function readCache() {
+  try {
+    if (existsSync(CONTEXT_CACHE_FILE)) {
+      return JSON.parse(readFileSync(CONTEXT_CACHE_FILE, "utf8"));
+    }
+  } catch {}
+  return null;
+}
+
+function writeCache(data) {
+  ensureCacheDir();
+  writeFileSync(CONTEXT_CACHE_FILE, JSON.stringify(data));
+}
+
+function queueMemory(body) {
+  ensureCacheDir();
+  let queue = [];
+  try {
+    if (existsSync(MEMORY_QUEUE_FILE)) {
+      queue = JSON.parse(readFileSync(MEMORY_QUEUE_FILE, "utf8"));
+    }
+  } catch {}
+  queue.push({ ...body, _queued_at: new Date().toISOString() });
+  writeFileSync(MEMORY_QUEUE_FILE, JSON.stringify(queue));
+}
+
+async function flushMemoryQueue(projectId) {
+  if (!existsSync(MEMORY_QUEUE_FILE)) return;
+  let queue = [];
+  try {
+    queue = JSON.parse(readFileSync(MEMORY_QUEUE_FILE, "utf8"));
+  } catch { return; }
+  if (!queue.length) return;
+
+  const remaining = [];
+  for (const item of queue) {
+    const { _queued_at, ...body } = item;
+    try {
+      await api("POST", `/projects/${projectId}/memory`, body);
+    } catch {
+      remaining.push(item);
+    }
+  }
+  if (remaining.length === 0) {
+    try { writeFileSync(MEMORY_QUEUE_FILE, "[]"); } catch {}
+  } else {
+    writeFileSync(MEMORY_QUEUE_FILE, JSON.stringify(remaining));
+  }
+}
+
+async function getContextWithCache(projectId, scope) {
+  let path = `/projects/${projectId}/context?format=compact`;
+  if (scope === "all") path += "&scope=all";
+
+  // Try API first
+  try {
+    const data = await api("GET", path);
+    writeCache({ data, _cached_at: new Date().toISOString(), project_id: projectId });
+    // Flush any queued memories in the background
+    flushMemoryQueue(projectId).catch(() => {});
+    return data;
+  } catch (err) {
+    // Fall back to cache
+    const cached = readCache();
+    if (cached?.data) {
+      process.stderr.write(`saor: API unreachable, using cached context from ${cached._cached_at}\n`);
+      return cached.data;
+    }
+    throw err;
+  }
+}
+
 // =====================
 // MCP Server
 // =====================
 
 const server = new McpServer({
   name: "saor",
-  version: "2.2.0",
+  version: "3.0.0",
 });
 
 const projectIdParam = z
@@ -160,12 +296,7 @@ server.tool(
   },
   async ({ task, scope, project_id }) => {
     const pid = await resolveProject(project_id);
-    const params = [];
-    if (task) params.push(`task=${encodeURIComponent(task)}`);
-    if (scope === "all") params.push("scope=all");
-    let path = `/projects/${pid}/context`;
-    if (params.length) path += `?${params.join("&")}`;
-    const data = await api("GET", path);
+    const data = await getContextWithCache(pid, scope || "all");
     return {
       content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
     };
@@ -180,10 +311,10 @@ server.tool(
       .string()
       .describe("What was learned — a clear, concise statement"),
     memory_type: z
-      .enum(["semantic", "procedural", "strategic", "preference", "performance"])
+      .enum(["semantic", "procedural", "strategic", "preference", "performance", "failure"])
       .optional()
       .describe(
-        "semantic: facts/knowledge. procedural: how things were done. strategic: goals/decisions. preference: likes/dislikes. performance: what worked. Defaults to semantic."
+        "semantic: facts/knowledge. procedural: how things were done. strategic: goals/decisions. preference: likes/dislikes. performance: what worked. failure: what went wrong — record so no agent repeats it. Defaults to semantic."
       ),
     tags: z
       .array(z.string())
@@ -209,9 +340,33 @@ server.tool(
       .describe(
         "Memory IDs to link to explicitly. Usually not needed — tag-based auto-linking handles this."
       ),
+    epistemic_status: z
+      .enum(["observation", "fact", "inference", "hypothesis", "preference", "decision", "correction"])
+      .optional()
+      .describe(
+        "How certain is this knowledge? observation: raw data. fact: verified truth. inference: derived from evidence. hypothesis: untested belief. preference: subjective choice. decision: committed action. correction: supersedes a prior memory."
+      ),
+    confidence: z
+      .number()
+      .optional()
+      .describe(
+        "0-1 confidence in this memory. 1.0 for facts, 0.3-0.6 for hypotheses. Pairs with epistemic_status."
+      ),
+    source_agent: z
+      .string()
+      .optional()
+      .describe(
+        "Which agent wrote this memory (e.g. 'claude-code', 'cursor', 'custom-agent'). Max 100 chars."
+      ),
+    source_context: z
+      .string()
+      .optional()
+      .describe(
+        "Where this memory came from (e.g. 'code review of auth module', 'user interview'). Max 500 chars."
+      ),
     project_id: projectIdParam,
   },
-  async ({ content, memory_type, tags, importance, tier, related_to, project_id }) => {
+  async ({ content, memory_type, tags, importance, tier, related_to, epistemic_status, confidence, source_agent, source_context, project_id }) => {
     const pid = await resolveProject(project_id);
     const body = {
       content: { learned: content },
@@ -221,14 +376,63 @@ server.tool(
     };
     if (tags?.length) body.tags = tags;
     if (related_to?.length) body.related_to = related_to;
-    const data = await api("POST", `/projects/${pid}/memory`, body);
+    if (epistemic_status) body.epistemic_status = epistemic_status;
+    if (confidence !== undefined && confidence !== null) body.confidence = confidence;
+    if (source_agent) body.source_agent = source_agent;
+    if (source_context) body.source_context = source_context;
+    try {
+      const data = await api("POST", `/projects/${pid}/memory`, body);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Memory saved: "${data.data?.id || data}"`,
+          },
+        ],
+      };
+    } catch (err) {
+      queueMemory({ ...body, _project_id: pid });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Memory queued locally (API unreachable). Will sync on next brain_context load. Content: "${content.substring(0, 60)}..."`,
+          },
+        ],
+      };
+    }
+  }
+);
+
+server.tool(
+  "brain_search",
+  "Search memories by tags or keywords — no LLM needed, instant results. Use this for fast recall: 'what do we know about pricing?' or filter by tags like ['architecture', 'decision']. Faster and cheaper than brain_query.",
+  {
+    tags: z
+      .array(z.string())
+      .optional()
+      .describe("Filter by tags — returns memories with overlapping tags. e.g. ['pricing', 'decision']"),
+    q: z
+      .string()
+      .optional()
+      .describe("Keyword search across memory content"),
+    memory_type: z
+      .enum(["semantic", "procedural", "strategic", "preference", "performance", "failure"])
+      .optional()
+      .describe("Filter by memory type"),
+    project_id: projectIdParam,
+  },
+  async ({ tags, q, memory_type, project_id }) => {
+    const pid = await resolveProject(project_id);
+    const params = [];
+    if (tags?.length) params.push(`tags=${tags.join(",")}`);
+    if (q) params.push(`q=${encodeURIComponent(q)}`);
+    if (memory_type) params.push(`type=${memory_type}`);
+    let path = `/projects/${pid}/memory`;
+    if (params.length) path += `?${params.join("&")}`;
+    const data = await api("GET", path);
     return {
-      content: [
-        {
-          type: "text",
-          text: `Memory saved: "${data.data?.id || data}"`,
-        },
-      ],
+      content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
     };
   }
 );

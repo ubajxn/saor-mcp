@@ -1,6 +1,6 @@
 {
   "name": "saor-mcp",
-  "version": "2.2.0",
+  "version": "3.0.0",
   "description": "Your AI remembers now. MCP server for saor.io — persistent brain that compounds across every session.",
   "type": "module",
   "main": "index.js",
